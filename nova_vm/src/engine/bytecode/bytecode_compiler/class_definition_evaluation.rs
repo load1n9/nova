@@ -224,7 +224,8 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope> for ast::Class<
         // 11. Else, let constructor be the ConstructorMethod of ClassBody.
         let constructor = self.body.body.iter().find_map(|class_element| {
             if let ast::ClassElement::MethodDefinition(c) = class_element {
-                if c.kind.is_constructor() {
+                // Constructor overload signatures have no body.
+                if c.kind.is_constructor() && c.value.body.is_some() {
                     Some(c)
                 } else {
                     None
@@ -445,6 +446,14 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope> for ast::Class<
         // 25. For each ClassElement e of elements, do
         let mut computed_field_initialiser_count: u32 = 0;
         for e in self.body.body.iter() {
+            // Abstract and `declare` members, overload signatures and index
+            // signatures only exist in the type system.
+            #[cfg(feature = "typescript")]
+            if e.is_typescript_syntax()
+                || matches!(e, ast::ClassElement::PropertyDefinition(prop) if prop.declare)
+            {
+                continue;
+            }
             let is_static: bool;
             let element = match e {
                 ast::ClassElement::StaticBlock(static_block) => {
@@ -643,9 +652,19 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope> for ast::Class<
                     is_strict: true,
                     ast: FunctionAstRef::ClassConstructor(&constructor.value),
                 };
-                constructor_ctx.compile_function_body(constructor_data);
-                let executable = constructor_ctx.finish();
-                ctx.set_function_expression_bytecode(constructor_index, executable);
+                if self.super_class.is_some() {
+                    let initializer = constructor_ctx.finish();
+                    let (agent, gc) = ctx.get_agent_and_gc();
+                    let mut body_ctx = CompileContext::new(agent, source_code, gc);
+                    body_ctx.compile_function_body(constructor_data);
+                    let executable = body_ctx.finish();
+                    ctx.set_function_expression_bytecode(constructor_index, executable);
+                    ctx.set_function_expression_field_initializer(constructor_index, initializer);
+                } else {
+                    constructor_ctx.compile_function_body(constructor_data);
+                    let executable = constructor_ctx.finish();
+                    ctx.set_function_expression_bytecode(constructor_index, executable);
+                }
             } else {
                 let executable = constructor_ctx.finish();
                 ctx.add_class_initializer_bytecode(executable, has_constructor_parent);
@@ -854,6 +873,7 @@ fn define_constructor_method(
             // CompileContext holds a name identifier for us if this is NamedEvaluation.
             identifier: None,
             compiled_bytecode: None,
+            compiled_field_initializer_bytecode: None,
         },
         has_constructor_parent.into(),
     )
@@ -915,6 +935,7 @@ fn define_method<'s>(
             // Note: method name is always found in the result register.
             identifier: Some(NamedEvaluationParameter::Result),
             compiled_bytecode: None,
+            compiled_field_initializer_bytecode: None,
         },
         // enumerable: false,
         false.into(),
@@ -998,6 +1019,7 @@ fn define_private_method<'s>(
             }),
             identifier: Some(NamedEvaluationParameter::Result),
             compiled_bytecode: None,
+            compiled_field_initializer_bytecode: None,
         },
         immediate.into(),
     );
@@ -1102,9 +1124,9 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope> for ast::Static
                     is_constant_declaration.set(false);
                 }
                 LexicallyScopedDeclaration::Function(decl) => {
-                    // Skip function declarations with declare modifier - they are TypeScript ambient declarations
+                    // Skip `declare function` and overload signatures.
                     #[cfg(feature = "typescript")]
-                    if decl.declare {
+                    if decl.is_typescript_syntax() {
                         return;
                     }
 

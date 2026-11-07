@@ -1237,6 +1237,7 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope> for ast::Functi
                 }),
                 identifier,
                 compiled_bytecode: None,
+                compiled_field_initializer_bytecode: None,
             },
         );
     }
@@ -1436,6 +1437,7 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope> for ast::Object
                                         }),
                                         identifier,
                                         compiled_bytecode: None,
+                                        compiled_field_initializer_bytecode: None,
                                     },
                                     // enumerable: true,
                                     true.into(),
@@ -1484,6 +1486,7 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope> for ast::Object
                                     }),
                                     identifier: None,
                                     compiled_bytecode: None,
+                                    compiled_field_initializer_bytecode: None,
                                 },
                                 // enumerable: true,
                                 true.into(),
@@ -4492,12 +4495,13 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope> for ast::Statem
             | Self::TSGlobalDeclaration(_) => {
                 unreachable!()
             }
-            // TODO: Implement TypeScript-specific statement compilation
-            Self::TSExportAssignment(_)
-            | Self::TSImportEqualsDeclaration(_)
-            | Self::TSNamespaceExportDeclaration(_) => {
-                unreachable!()
+            Self::TSNamespaceExportDeclaration(_) => {
+                ControlFlow::Continue(StatementContinue::Empty)
             }
+            // `import x = ...` that isn't type-only and `export =` are rejected
+            // when parsing, and type-only `import x = ...` has no code.
+            Self::TSImportEqualsDeclaration(_) => ControlFlow::Continue(StatementContinue::Empty),
+            Self::TSExportAssignment(_) => unreachable!(),
         }
     }
 }

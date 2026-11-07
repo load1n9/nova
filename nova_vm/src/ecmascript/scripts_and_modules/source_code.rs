@@ -8,6 +8,8 @@
 //! SourceCode for their function source text.
 
 use core::fmt::Debug;
+#[cfg(feature = "jsx")]
+use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast;
@@ -15,6 +17,8 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::{Parser, ParserReturn};
 use oxc_semantic::{AstNodes, Scoping, SemanticBuilder, SemanticBuilderReturn};
 use oxc_span::SourceType;
+#[cfg(feature = "jsx")]
+use oxc_transformer::{JsxOptions, JsxRuntime, TransformOptions, Transformer};
 
 use crate::{
     ecmascript::{HeapString, String, execution::Agent},
@@ -84,10 +88,15 @@ impl<'a> SourceCode<'a> {
         source: String,
         source_type: SourceCodeType,
         #[cfg(feature = "typescript")] typescript: bool,
+        #[cfg(feature = "jsx")] jsx_import_source: Option<&str>,
         gc: NoGcScope<'a, '_>,
     ) -> Result<ParseResult<'a>, Vec<OxcDiagnostic>> {
         #[cfg(not(feature = "typescript"))]
         let typescript = false;
+        #[cfg(feature = "jsx")]
+        let jsx = jsx_import_source.is_some();
+        #[cfg(not(feature = "jsx"))]
+        let jsx = false;
         // If the source code is not a heap string, pad it with whitespace and
         // allocate it on the heap. This makes it safe (for some definition of
         // "safe") for the any functions created referring to this source code
@@ -157,7 +166,9 @@ impl<'a> SourceCode<'a> {
                 // no module declarations or TLA. If that passes and we're
                 // strict, then we parse the script as a module which sets
                 // strict mode on.
-                let source_type = SourceType::script().with_typescript(typescript);
+                let source_type = SourceType::script()
+                    .with_typescript(typescript)
+                    .with_jsx(jsx);
                 let sloppy_result = Parser::new(&allocator, source_text, source_type).parse();
                 if strict {
                     let ParserReturn {
@@ -194,7 +205,7 @@ impl<'a> SourceCode<'a> {
                         );
                     }
 
-                    let source_type = SourceType::mjs().with_typescript(typescript);
+                    let source_type = SourceType::mjs().with_typescript(typescript).with_jsx(jsx);
                     let strict_result = Parser::new(&allocator, source_text, source_type).parse();
                     if strict_result.panicked {
                         let errors = strict_result.errors;
@@ -207,13 +218,16 @@ impl<'a> SourceCode<'a> {
                 }
             }
             SourceCodeType::Module => {
-                let source_type = SourceType::mjs().with_typescript(typescript);
+                let source_type = SourceType::mjs().with_typescript(typescript).with_jsx(jsx);
                 Parser::new(&allocator, source_text, source_type).parse()
             }
         };
 
+        #[cfg_attr(not(feature = "jsx"), allow(unused_mut))]
         let ParserReturn {
-            errors, program, ..
+            errors,
+            mut program,
+            ..
         } = parser_result;
 
         if !errors.is_empty() {
@@ -227,7 +241,50 @@ impl<'a> SourceCode<'a> {
         if !errors.is_empty() {
             return Err(errors);
         }
+
+        // Types are stripped, not compiled, so syntax that would need code
+        // generated for it is rejected instead of silently doing nothing.
+        #[cfg(feature = "typescript")]
+        if typescript {
+            let errors = non_erasable_typescript(semantic.nodes());
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+        }
+
+        // The bytecode compiler doesn't handle JSX, so lower it to calls first.
+        #[cfg(feature = "jsx")]
+        let (scoping, nodes) = if let Some(import_source) = jsx_import_source {
+            let options = TransformOptions {
+                jsx: JsxOptions {
+                    runtime: JsxRuntime::Automatic,
+                    import_source: Some(import_source.to_owned()),
+                    ..JsxOptions::enable()
+                },
+                ..TransformOptions::default()
+            };
+            let path = Path::new(if typescript {
+                "module.tsx"
+            } else {
+                "module.jsx"
+            });
+            let transformed = Transformer::new(&allocator, path, &options)
+                .build_with_scoping(semantic.into_scoping(), &mut program);
+            if !transformed.errors.is_empty() {
+                return Err(transformed.errors);
+            }
+            // The transform changed the tree, so the semantic data is stale.
+            let SemanticBuilderReturn { errors, semantic } = SemanticBuilder::new().build(&program);
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            semantic.into_scoping_and_nodes()
+        } else {
+            semantic.into_scoping_and_nodes()
+        };
+        #[cfg(not(feature = "jsx"))]
         let (scoping, nodes) = semantic.into_scoping_and_nodes();
+
         let is_strict = source_type.is_strict() || program.has_use_strict_directive();
 
         // SAFETY: Caller guarantees that they will drop the Program before
@@ -375,6 +432,42 @@ impl HeapMarkAndSweep for SourceCode<'static> {
     }
 }
 
+/// Errors for TypeScript syntax that has runtime behaviour and so can't just
+/// be stripped. Enums are compiled natively and aren't reported.
+#[cfg(feature = "typescript")]
+fn non_erasable_typescript(nodes: &AstNodes) -> Vec<OxcDiagnostic> {
+    use oxc_ast::{AstKind, ast::TSModuleDeclarationBody};
+    use oxc_span::GetSpan;
+
+    let mut errors = Vec::new();
+    for node in nodes.iter() {
+        let message = match node.kind() {
+            AstKind::FormalParameter(param)
+                if param.accessibility.is_some() || param.readonly || param.r#override =>
+            {
+                "TypeScript parameter properties are not supported, assign the field in the constructor instead"
+            }
+            AstKind::TSModuleDeclaration(module)
+                if !module.declare
+                    && matches!(
+                        &module.body,
+                        Some(TSModuleDeclarationBody::TSModuleBlock(block))
+                            if !block.body.iter().all(|statement| statement.is_typescript_syntax())
+                    ) =>
+            {
+                "TypeScript namespaces with runtime code are not supported"
+            }
+            AstKind::TSImportEqualsDeclaration(decl) if decl.import_kind.is_value() => {
+                "TypeScript `import x = ...` is not supported"
+            }
+            AstKind::TSExportAssignment(_) => "TypeScript `export =` is not supported",
+            _ => continue,
+        };
+        errors.push(OxcDiagnostic::error(message).with_label(node.kind().span()));
+    }
+    errors
+}
+
 #[cfg(test)]
 mod test {
     use crate::{
@@ -401,6 +494,8 @@ mod test {
                 SourceCodeType::Script { strict: false },
                 #[cfg(feature = "typescript")]
                 false,
+                #[cfg(feature = "jsx")]
+                None,
                 gc.nogc(),
             )
         }
@@ -425,6 +520,8 @@ mod test {
                 SourceCodeType::Script { strict: true },
                 #[cfg(feature = "typescript")]
                 false,
+                #[cfg(feature = "jsx")]
+                None,
                 gc.nogc(),
             )
         }
@@ -449,6 +546,8 @@ mod test {
                 SourceCodeType::Script { strict: true },
                 #[cfg(feature = "typescript")]
                 false,
+                #[cfg(feature = "jsx")]
+                None,
                 gc.nogc(),
             )
         }
@@ -464,5 +563,81 @@ mod test {
         // SourceCodes vector invalidates the Program's references into the
         // allocator, this should catch that under Miri.
         assert!(body[0].is_declaration());
+    }
+
+    #[cfg(feature = "jsx")]
+    #[test]
+    fn jsx_imports_runtime_from_host_source() {
+        let (mut gc, mut scope) = unsafe { GcScope::create_root() };
+        let mut gc = GcScope::new(&mut gc, &mut scope);
+        let mut agent = Agent::new(AgentOptions::default(), &DefaultHostHooks);
+        initialize_default_realm(&mut agent, gc.reborrow());
+
+        let source_text = String::from_static_str(&mut agent, "export default <div />;", gc.nogc());
+        // SAFETY: tests.
+        let ParseResult { body, .. } = unsafe {
+            SourceCode::parse_source(
+                &mut agent,
+                source_text,
+                SourceCodeType::Module,
+                #[cfg(feature = "typescript")]
+                false,
+                Some("some-lib"),
+                gc.nogc(),
+            )
+        }
+        .unwrap();
+        let oxc_ast::ast::Statement::ImportDeclaration(import) = &body[0] else {
+            panic!("expected the JSX runtime import first");
+        };
+        assert_eq!(import.source.value, "some-lib/jsx-runtime");
+    }
+
+    #[cfg(feature = "typescript")]
+    fn parse_typescript_module(source: &'static str) -> Result<(), std::string::String> {
+        let (mut gc, mut scope) = unsafe { GcScope::create_root() };
+        let mut gc = GcScope::new(&mut gc, &mut scope);
+        let mut agent = Agent::new(AgentOptions::default(), &DefaultHostHooks);
+        initialize_default_realm(&mut agent, gc.reborrow());
+        let source_text = String::from_static_str(&mut agent, source, gc.nogc());
+        // SAFETY: tests.
+        unsafe {
+            SourceCode::parse_source(
+                &mut agent,
+                source_text,
+                SourceCodeType::Module,
+                true,
+                #[cfg(feature = "jsx")]
+                None,
+                gc.nogc(),
+            )
+        }
+        .map(|_| ())
+        .map_err(|errors| errors[0].message.to_string())
+    }
+
+    #[cfg(feature = "typescript")]
+    #[test]
+    fn erasable_typescript_parses() {
+        parse_typescript_module(
+            "function f(x: number): number;\nfunction f(x: any) { return x; }\n\
+             class C { constructor(); constructor(a?: number) {} declare d: number; [k: string]: any; }\n\
+             namespace Types { export type T = string; }\n\
+             declare namespace Ambient { const x: number; }",
+        )
+        .unwrap();
+    }
+
+    #[cfg(feature = "typescript")]
+    #[test]
+    fn non_erasable_typescript_is_rejected() {
+        for source in [
+            "class C { constructor(private a: number) {} }",
+            "namespace N { export const x = 1; }",
+            "import fs = require('fs');",
+            "export = 1;",
+        ] {
+            assert!(parse_typescript_module(source).is_err(), "{source}");
+        }
     }
 }

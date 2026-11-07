@@ -46,6 +46,10 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope>
             //  ExportDeclaration : export default HoistableDeclaration
             // 1. Return ? Evaluation of HoistableDeclaration.
             ast::ExportDefaultDeclarationKind::FunctionDeclaration(decl) => {
+                #[cfg(feature = "typescript")]
+                if decl.is_typescript_syntax() {
+                    return ControlFlow::Continue(());
+                }
                 if decl.id.is_none() {
                     ctx.add_instruction_with_constant(
                         Instruction::StoreConstant,
@@ -143,7 +147,10 @@ impl<'a, 's, 'gc, 'scope> CompileEvaluation<'a, 's, 'gc, 'scope>
             | ast::Declaration::TSInterfaceDeclaration(_) => ControlFlow::Continue(()),
             #[cfg(feature = "typescript")]
             ast::Declaration::TSEnumDeclaration(decl) => {
-                decl.compile(ctx);
+                // `declare enum` is ambient and has no runtime value.
+                if !decl.declare {
+                    decl.compile(ctx);
+                }
                 ControlFlow::Continue(())
             }
             #[cfg(feature = "typescript")]

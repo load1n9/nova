@@ -1634,8 +1634,19 @@ pub fn parse_module<'a>(
     source_text: String,
     realm: Realm,
     host_defined: Option<HostDefined>,
+    // `Some` parses the module as JSX, importing the automatic runtime from
+    // `{jsx_import_source}/jsx-runtime`. Per module, because JSX changes how
+    // TypeScript type assertions parse. Not feature gated so that enabling
+    // `jsx` doesn't change the signature for other crates in the build.
+    jsx_import_source: Option<&str>,
     gc: NoGcScope<'a, '_>,
 ) -> Result<SourceTextModule<'a>, Vec<OxcDiagnostic>> {
+    #[cfg(not(feature = "jsx"))]
+    if jsx_import_source.is_some() {
+        return Err(vec![OxcDiagnostic::error(
+            "JSX requires the `jsx` feature of nova_vm",
+        )]);
+    }
     let realm = realm.bind(gc);
     // 1. Let body be ParseText(sourceText, Module).
     // SAFETY: Script keeps the SourceCode reference alive in the Heap, thus
@@ -1647,6 +1658,8 @@ pub fn parse_module<'a>(
             SourceCodeType::Module,
             #[cfg(feature = "typescript")]
             true,
+            #[cfg(feature = "jsx")]
+            jsx_import_source,
             gc,
         )
     };
@@ -1734,8 +1747,10 @@ pub fn parse_module<'a>(
             ast::ModuleDeclaration::ExportAllDeclaration(_)
             | ast::ModuleDeclaration::ExportDefaultDeclaration(_)
             | ast::ModuleDeclaration::ExportNamedDeclaration(_) => {}
-            ast::ModuleDeclaration::TSExportAssignment(_)
-            | ast::ModuleDeclaration::TSNamespaceExportDeclaration(_) => unreachable!(),
+            // `export as namespace` only names a global for declaration files.
+            ast::ModuleDeclaration::TSNamespaceExportDeclaration(_) => {}
+            // Rejected when parsing.
+            ast::ModuleDeclaration::TSExportAssignment(_) => unreachable!(),
         }
     }
     // 6. Let indirectExportEntries be a new empty List.
@@ -1755,6 +1770,10 @@ pub fn parse_module<'a>(
             ast::ModuleDeclaration::ExportDefaultDeclaration(ee) => {
                 match &ee.declaration {
                     ast::ExportDefaultDeclarationKind::FunctionDeclaration(ee) => {
+                        #[cfg(feature = "typescript")]
+                        if ee.is_typescript_syntax() {
+                            continue;
+                        }
                         // ExportDeclaration : export default HoistableDeclaration
                         // 1. Let names be the BoundNames of HoistableDeclaration.
                         // 2. Let localName be the sole element of names.
@@ -1864,6 +1883,11 @@ pub fn parse_module<'a>(
                 }
             }
             ast::ModuleDeclaration::ExportNamedDeclaration(ee) => {
+                // Type-only exports are erased by TypeScript.
+                #[cfg(feature = "typescript")]
+                if ee.export_kind.is_type() {
+                    continue;
+                }
                 if let Some(source) = &ee.source {
                     // export { a, b as c } from "source";
                     //  ExportSpecifier : ModuleExportName
@@ -1873,6 +1897,11 @@ pub fn parse_module<'a>(
                     requested_modules.push(module_request);
                     debug_assert!(ee.declaration.is_none());
                     for entry in ee.specifiers.iter() {
+                        // Type-only specifiers are erased by TypeScript.
+                        #[cfg(feature = "typescript")]
+                        if entry.export_kind.is_type() {
+                            continue;
+                        }
                         // 1. Let sourceName be the StringValue of the first ModuleExportName.
                         let source_name = String::from_str(agent, entry.local.name().as_str(), gc);
                         // 2. Let exportName be the StringValue of the second ModuleExportName.
@@ -1906,6 +1935,25 @@ pub fn parse_module<'a>(
                     //  ExportDeclaration : export Declaration
                     //  ExportDeclaration : export VariableStatement
                     if let Some(decl) = &ee.declaration {
+                        // Overload signatures and `declare function` export nothing.
+                        #[cfg(feature = "typescript")]
+                        if let ast::Declaration::FunctionDeclaration(f) = decl
+                            && f.is_typescript_syntax()
+                        {
+                            continue;
+                        }
+                        // oxc's BoundNames yields nothing for enums, but a non-ambient
+                        // enum has a runtime binding.
+                        #[cfg(feature = "typescript")]
+                        if let ast::Declaration::TSEnumDeclaration(e) = decl
+                            && !e.declare
+                        {
+                            let name = String::from_str(agent, e.id.name.as_str(), gc);
+                            local_export_entries.push(LocalExportEntryRecord {
+                                local_name: name,
+                                export_name: name,
+                            });
+                        }
                         // 1. Let entries be a new empty List.
                         // 2. Let names be the BoundNames of Declaration.
                         // 2. Let names be the BoundNames of VariableStatement.
@@ -1926,6 +1974,11 @@ pub fn parse_module<'a>(
                         // 4. Return entries.
                     } else {
                         for entry in ee.specifiers.iter() {
+                            // Type-only specifiers are erased by TypeScript.
+                            #[cfg(feature = "typescript")]
+                            if entry.export_kind.is_type() {
+                                continue;
+                            }
                             // 1. Let sourceName be the StringValue of the first ModuleExportName.
                             let source_name =
                                 String::from_str(agent, entry.local.name().as_str(), gc);
@@ -1937,6 +1990,32 @@ pub fn parse_module<'a>(
                             };
                             // a. Let localName be sourceName.
                             let local_name = source_name;
+                            // ParseModule 10.a.ii. If importedBoundNames contains
+                            // ee.[[LocalName]], then
+                            if imported_bound_names.contains(entry.local.name().as_str()) {
+                                // 1. Let ie be the element of importEntries whose [[LocalName]] is ee.[[LocalName]].
+                                let ie = import_entries
+                                    .iter()
+                                    .find(|element| element.local_name == local_name)
+                                    .unwrap();
+                                // 2. If ie.[[ImportName]] is not namespace-object, then
+                                if let Some(import_name) = ie.import_name {
+                                    // a. NOTE: This is a re-export of a single name.
+                                    // b. Append the ExportEntry Record { [[ModuleRequest]]:
+                                    //    ie.[[ModuleRequest]], [[ImportName]]: ie.[[ImportName]],
+                                    //    [[LocalName]]: null, [[ExportName]]: ee.[[ExportName]] }
+                                    //    to indirectExportEntries.
+                                    indirect_export_entries.push(IndirectExportEntryRecord {
+                                        module_request: ie.module_request,
+                                        import_name: Some(import_name),
+                                        export_name,
+                                    });
+                                    continue;
+                                }
+                                // 3. Else,
+                                //    a. NOTE: This is a re-export of an imported module namespace
+                                //       object. Append ee to localExportEntries (below).
+                            }
                             // b. Let importName be null.
                             // 4. Return a List whose sole element is a new ExportEntry Record {
                             local_export_entries.push(LocalExportEntryRecord {
@@ -1953,6 +2032,11 @@ pub fn parse_module<'a>(
                 }
             }
             ast::ModuleDeclaration::ExportAllDeclaration(ee) => {
+                // Type-only exports are erased by TypeScript.
+                #[cfg(feature = "typescript")]
+                if ee.export_kind.is_type() {
+                    continue;
+                }
                 if let Some(exported) = &ee.exported {
                     // c. Else,
                     // i. Append ee to indirectExportEntries.
@@ -1976,8 +2060,10 @@ pub fn parse_module<'a>(
                 }
             }
             ast::ModuleDeclaration::ImportDeclaration(_) => {}
-            ast::ModuleDeclaration::TSExportAssignment(_)
-            | ast::ModuleDeclaration::TSNamespaceExportDeclaration(_) => unreachable!(),
+            // `export as namespace` only names a global for declaration files.
+            ast::ModuleDeclaration::TSNamespaceExportDeclaration(_) => {}
+            // Rejected when parsing.
+            ast::ModuleDeclaration::TSExportAssignment(_) => unreachable!(),
         }
     }
 
@@ -2080,7 +2166,7 @@ impl HeapMarkAndSweep for SourceTextModuleRecord<'static> {
             abstract_fields,
             cyclic_fields,
             ecmascript_code: _,
-            compiled_bytecode: _,
+            compiled_bytecode,
             context: _,
             import_meta,
             import_entries,
@@ -2091,6 +2177,7 @@ impl HeapMarkAndSweep for SourceTextModuleRecord<'static> {
         } = self;
         abstract_fields.mark_values(queues);
         cyclic_fields.mark_values(queues);
+        compiled_bytecode.mark_values(queues);
         import_meta.mark_values(queues);
         source_code.mark_values(queues);
         import_entries.mark_values(queues);
@@ -2103,7 +2190,7 @@ impl HeapMarkAndSweep for SourceTextModuleRecord<'static> {
             abstract_fields,
             cyclic_fields,
             ecmascript_code: _,
-            compiled_bytecode: _,
+            compiled_bytecode,
             context: _,
             import_meta,
             import_entries,
@@ -2114,6 +2201,7 @@ impl HeapMarkAndSweep for SourceTextModuleRecord<'static> {
         } = self;
         abstract_fields.sweep_values(compactions);
         cyclic_fields.sweep_values(compactions);
+        compiled_bytecode.sweep_values(compactions);
         import_meta.sweep_values(compactions);
         source_code.sweep_values(compactions);
         import_entries.sweep_values(compactions);
