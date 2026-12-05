@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use oxc_ast::ast::RegExpFlags;
+use std::borrow::Cow;
+
 use regex::bytes::{Regex, RegexBuilder};
 use wtf8::Wtf8Buf;
 
@@ -129,8 +131,8 @@ impl<'a> RegExpHeapData<'a> {
         pattern: &str,
         flags: RegExpFlags,
     ) -> Result<Regex, regex::Error> {
-        RegexBuilder::new(pattern)
-            .dot_matches_new_line((flags & RegExpFlags::M).bits() > 0)
+        RegexBuilder::new(&translate_null_escapes(pattern))
+            .multi_line((flags & RegExpFlags::M).bits() > 0)
             .case_insensitive((flags & RegExpFlags::I).bits() > 0)
             .unicode(true)
             .dot_matches_new_line((flags & RegExpFlags::S).bits() > 0)
@@ -163,6 +165,33 @@ impl<'a> RegExpHeapData<'a> {
         });
         regexp_string
     }
+}
+
+/// `\0` not followed by a digit is the NUL character in JavaScript, but the
+/// regex crate reads it as a backreference, which it doesn't support.
+fn translate_null_escapes(pattern: &str) -> Cow<'_, str> {
+    if !pattern.contains("\\0") {
+        return Cow::Borrowed(pattern);
+    }
+    let mut out = std::string::String::with_capacity(pattern.len() + 4);
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('0') if !chars.peek().is_some_and(char::is_ascii_digit) => {
+                out.push_str("\\x00");
+            }
+            Some(next) => {
+                out.push(c);
+                out.push(next);
+            }
+            None => out.push(c),
+        }
+    }
+    Cow::Owned(out)
 }
 
 impl Default for RegExpHeapData<'_> {
@@ -202,5 +231,33 @@ impl HeapMarkAndSweep for RegExpHeapData<'static> {
         } = self;
         object_index.sweep_values(compactions);
         original_source.sweep_values(compactions);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use oxc_ast::ast::RegExpFlags;
+
+    use super::{RegExpHeapData, translate_null_escapes};
+
+    #[test]
+    fn null_escape_is_nul() {
+        assert_eq!(translate_null_escapes(r"a\0b"), r"a\x00b");
+        assert_eq!(translate_null_escapes(r"[\s\0<>]"), r"[\s\x00<>]");
+        // An escaped backslash followed by 0 and legacy octal escapes stay as they are.
+        assert_eq!(translate_null_escapes(r"\\0"), r"\\0");
+        assert_eq!(translate_null_escapes(r"\01"), r"\01");
+        let regex = RegExpHeapData::compile_pattern(r"[\s\0<>]", RegExpFlags::empty()).unwrap();
+        assert!(regex.is_match(b"\0"));
+    }
+
+    #[test]
+    fn multiline_flag_anchors_lines() {
+        let multi_line = RegExpHeapData::compile_pattern("^b$", RegExpFlags::M).unwrap();
+        assert!(multi_line.is_match(b"a\nb\nc"));
+        let single_line = RegExpHeapData::compile_pattern("^b$", RegExpFlags::empty()).unwrap();
+        assert!(!single_line.is_match(b"a\nb\nc"));
+        let dot = RegExpHeapData::compile_pattern("a.b", RegExpFlags::M).unwrap();
+        assert!(!dot.is_match(b"a\nb"));
     }
 }
