@@ -2840,13 +2840,34 @@ impl StringPrototype {
         // 11. Return the substring of S from intStart to intEnd.
         let gc = gc.into_nogc();
         let s = scoped_s.get(agent).bind(gc);
-        let s_str = s.to_string_lossy_(agent);
-        Ok(String::from_string(
-            agent,
-            s_str[int_start as usize..int_end as usize].to_string(),
-            gc,
-        )
-        .into())
+        let from = int_start as usize;
+        let to = int_end as usize;
+        if from == to {
+            return Ok(String::EMPTY_STRING.into());
+        }
+        let len = size as usize;
+        let u8_from = if from == len {
+            Some(s.len_(agent))
+        } else {
+            s.utf8_index_(agent, from)
+        };
+        let u8_to = if to == len {
+            Some(s.len_(agent))
+        } else {
+            s.utf8_index_(agent, to)
+        };
+        if let (Some(u8_from), Some(u8_to)) = (u8_from, u8_to) {
+            let mut buf = Wtf8Buf::with_capacity(u8_to - u8_from);
+            buf.push_wtf8(s.as_wtf8_(agent).slice(u8_from, u8_to));
+            return Ok(String::from_wtf8_buf(agent, buf, gc).into());
+        }
+        let units: Vec<u16> = s
+            .as_wtf8_(agent)
+            .to_ill_formed_utf16()
+            .skip(from)
+            .take(to - from)
+            .collect();
+        Ok(String::from_wtf8_buf(agent, Wtf8Buf::from_ill_formed_utf16(&units), gc).into())
     }
 
     /// ### [B.2.2.2 String.prototype.anchor ( name )](https://tc39.es/ecma262/#sec-string.prototype.anchor)
